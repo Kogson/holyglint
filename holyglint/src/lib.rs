@@ -3,7 +3,7 @@
 //! HolyGlint: the settings page for the light that shines on COSMIC's outlines. Its own app and Kosmic show it.
 //! The display program watches the same settings and follows every change right away.
 
-mod color;
+pub mod color;
 mod pick;
 mod picture;
 mod preview;
@@ -16,7 +16,6 @@ use std::{
     time::Duration,
 };
 
-use color::Of;
 use cosmic::{
     Element,
     app::Task,
@@ -29,6 +28,8 @@ use cosmic_comp_config::{
     glint::{GlintConfig, Light},
 };
 
+pub use pick::pick;
+
 pub const APP_ID: &str = "io.github.kogson.HolyGlint";
 /// The display program's settings
 const COMP: &str = "com.system76.CosmicComp";
@@ -36,6 +37,18 @@ const COMP: &str = "com.system76.CosmicComp";
 const WIDE: f32 = 560.0;
 /// As wide as the longest label, so what comes after them is in line
 const LABEL: Length = Length::Fixed(88.0);
+
+/// Whose color it is
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Of {
+    Light,
+    Reflection,
+    BarOutline,
+}
+
+impl Of {
+    const ALL: [Self; 3] = [Self::Light, Self::Reflection, Self::BarOutline];
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -187,7 +200,22 @@ impl Page {
 
     /// `login` is what the desktop with the light is called on the login screen.
     pub fn new(login: &str) -> (Self, Task<Message>) {
-        let (config, mut problem) = match cosmic_config::Config::new(COMP, 1) {
+        let mut page = Self::open(login, cosmic_config::Config::new(COMP, 1));
+        let wallpaper = page.check_wallpaper();
+        (page, wallpaper)
+    }
+
+    /// For settings that are not the ones in use, on this wallpaper. It has no use for [`Page::subscription`], so send
+    /// [`Message::Changed`] when something else changed them.
+    pub fn own(login: &str, config: cosmic_config::Config, wallpaper: Option<Handle>) -> Self {
+        Self {
+            wallpaper,
+            ..Self::open(login, Ok(config))
+        }
+    }
+
+    fn open(login: &str, config: Result<cosmic_config::Config, cosmic_config::Error>) -> Self {
+        let (config, mut problem) = match config {
             Ok(config) => (Some(config), None),
             Err(err) => (None, Some(format!("Your settings can't be opened: {err}"))),
         };
@@ -219,8 +247,7 @@ impl Page {
             wallpaper: None,
         };
         page.show_colors();
-        let wallpaper = page.check_wallpaper();
-        (page, wallpaper)
+        page
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -295,7 +322,7 @@ impl Page {
                 self.picking = true;
                 self.show_picker = None;
                 cosmic::task::future(async move {
-                    let picked = tokio::task::spawn_blocking(pick::pick).await;
+                    let picked = tokio::task::spawn_blocking(pick).await;
                     Message::Picked(of, picked.unwrap_or_else(|err| Err(err.to_string())))
                 })
             }
@@ -439,11 +466,14 @@ impl Page {
             widget::button::text("Pick from screen")
                 .on_press_maybe((!self.picking).then_some(Message::PickFromScreen(of)))
         };
+        let show = |of: Of| move |open: bool| Message::ShowPicker(open.then_some(of));
+        let change = |of| move |change| Message::Color(of, change);
         let picker = &self.pickers[Of::Light as usize];
-        let numbers = picker.numbers(Of::Light).push(picker.swatch(
-            Of::Light,
+        let numbers = picker.numbers(change(Of::Light)).push(picker.swatch(
             32.0,
             self.show_picker == Some(Of::Light),
+            show(Of::Light),
+            change(Of::Light),
             None,
         ));
         let color = if wide {
@@ -463,11 +493,17 @@ impl Page {
             let same = widget::button::text(same)
                 .on_press_maybe(chosen.then_some(Message::Paint(of, None)));
             let more = widget::column::with_capacity(2)
-                .push(picker.numbers(of))
+                .push(picker.numbers(change(of)))
                 .push(widget::row::with_capacity(2).push(pick(of)).push(same))
                 .spacing(space.space_xxs);
             // as high as a slider, so the options next to each other are in line
-            picker.swatch(of, 26.0, self.show_picker == Some(of), Some(more.into()))
+            picker.swatch(
+                26.0,
+                self.show_picker == Some(of),
+                show(of),
+                change(of),
+                Some(more.into()),
+            )
         };
 
         let slide = |label, range, value, change: fn(&mut Light, f32)| {
@@ -766,6 +802,28 @@ mod tests {
             (0.25, [1.0, 0.0, 0.0])
         );
         assert_eq!(one.glint, two.glint);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_page_can_have_settings_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("holyglint-own-{}", std::process::id()));
+        let own = cosmic_config::Config::with_custom_path("own", 1, folder.clone()).unwrap();
+        let mine = GlintConfig {
+            bar_outline: true,
+            ..Default::default()
+        };
+        own.set("glint", &mine).unwrap();
+        let mut page = Page::own("", own.clone(), None);
+        assert_eq!(page.glint, mine);
+        let _ = page.update(Message::Light(Light {
+            brightness: 0.25,
+            ..page.light()
+        }));
+        page.close();
+        let saved = own.get::<GlintConfig>("glint").unwrap();
+        assert!(saved.bar_outline);
+        assert_eq!(saved.lights[0].brightness, 0.25);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

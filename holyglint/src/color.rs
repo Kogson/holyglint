@@ -12,7 +12,7 @@ use cosmic::{
     widget::{self, color_picker::color_button},
 };
 
-use crate::{Message, picture::Picture};
+use crate::picture::Picture;
 
 const SWATCH: f32 = 48.0;
 const SIZE: Size = Size::new(280.0, 192.0);
@@ -28,18 +28,6 @@ const HUE: Rectangle = Rectangle {
     width: 256.0,
     height: 16.0,
 };
-
-/// Whose color it is
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Of {
-    Light,
-    Reflection,
-    BarOutline,
-}
-
-impl Of {
-    pub const ALL: [Self; 3] = [Self::Light, Self::Reflection, Self::BarOutline];
-}
 
 #[derive(Debug, Clone)]
 pub enum Change {
@@ -122,19 +110,23 @@ impl Picker {
     }
 
     /// Boxes for R, G and B
-    pub fn numbers(&self, of: Of) -> widget::Row<'_, Message, Theme> {
+    pub fn numbers<M: Clone + 'static>(
+        &self,
+        change: impl Fn(Change) -> M + Clone + 'static,
+    ) -> widget::Row<'_, M, Theme> {
         let space = cosmic::theme::spacing();
         let row = widget::row::with_capacity(4)
             .align_y(Alignment::Center)
             .spacing(space.space_xs);
         let boxes = ["R", "G", "B"].into_iter().enumerate();
         boxes.fold(row, |row, (index, name)| {
+            let change = change.clone();
             let number = widget::text_input(
                 numbers(self.color)[index].to_string(),
                 self.typed[index].as_str(),
             )
             .select_on_focus(true)
-            .on_input(move |text| Message::Color(of, Change::Typed(index, text)))
+            .on_input(move |text| change(Change::Typed(index, text)))
             .width(Length::Fixed(52.0));
             row.push(
                 widget::row::with_capacity(2)
@@ -147,15 +139,16 @@ impl Picker {
     }
 
     /// The color as a button that opens the field, with `more` below it.
-    pub fn swatch<'a>(
+    pub fn swatch<'a, M: Clone + 'static>(
         &'a self,
-        of: Of,
         height: f32,
         open: bool,
-        more: Option<Element<'a, Message>>,
-    ) -> Element<'a, Message> {
+        show: impl Fn(bool) -> M,
+        change: impl Fn(Change) -> M + 'static,
+        more: Option<Element<'a, M>>,
+    ) -> Element<'a, M> {
         let swatch = color_button(
-            Some(Message::ShowPicker((!open).then_some(of))),
+            Some(show(!open)),
             Some(Color::from(self.color)),
             Length::Fill,
         )
@@ -165,7 +158,7 @@ impl Picker {
         let below = Point::new(SWATCH - SIZE.width, height + 8.0);
         let mut popover = widget::popover(swatch).position(widget::popover::Position::Point(below));
         if open {
-            let field = Canvas::new(Field(of, self.hsv))
+            let field = Canvas::new(Field(change, self.hsv))
                 .width(Length::Fixed(SIZE.width))
                 .height(Length::Fixed(SIZE.height));
             let more =
@@ -175,13 +168,13 @@ impl Picker {
                 .push_maybe(more);
             popover = popover
                 .popup(widget::container(popup).class(cosmic::theme::Container::Dropdown))
-                .on_close(Message::ShowPicker(None));
+                .on_close(show(false));
         }
         popover.into()
     }
 }
 
-struct Field(Of, Hsv);
+struct Field<F>(F, Hsv);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Part {
@@ -214,7 +207,7 @@ fn pick(old: Hsv, part: Part, at: Point) -> Hsv {
     }
 }
 
-impl Field {
+impl<F> Field<F> {
     fn paint(&self, frame: &mut Frame) {
         let full = |hue: f32| Color::from(Srgb::from_color(Hsv::new(hue, 1.0, 1.0)));
         let hue = self.1.hue.into_positive_degrees();
@@ -266,7 +259,7 @@ struct State {
     picture: Picture<Hsv>,
 }
 
-impl canvas::Program<Message, Theme, Renderer> for Field {
+impl<M, F: Fn(Change) -> M> canvas::Program<M, Theme, Renderer> for Field<F> {
     type State = State;
 
     fn update(
@@ -275,7 +268,7 @@ impl canvas::Program<Message, Theme, Renderer> for Field {
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<Action<Message>> {
+    ) -> Option<Action<M>> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 state.dragged = cursor.position_in(bounds).map(part_at);
@@ -290,7 +283,7 @@ impl canvas::Program<Message, Theme, Renderer> for Field {
         let part = state.dragged?;
         let at = cursor.position()?;
         let hsv = pick(self.1, part, Point::new(at.x - bounds.x, at.y - bounds.y));
-        Some(Action::publish(Message::Color(self.0, Change::Picked(hsv))).and_capture())
+        Some(Action::publish(self.0(Change::Picked(hsv))).and_capture())
     }
 
     fn draw(
@@ -340,6 +333,18 @@ mod tests {
         for nonsense in ["-1", "ff", "99999999999", "1.5"] {
             assert_eq!(typed(2, nonsense), ([255, 5, 255], String::new()));
         }
+    }
+
+    #[test]
+    fn any_page_can_show_it() {
+        #[derive(Clone)]
+        enum Other {
+            Show,
+            Color,
+        }
+        let picker = Picker::new(BLUE);
+        let _: Element<Other> = picker.numbers(|_| Other::Color).into();
+        let _ = picker.swatch(26.0, true, |_| Other::Show, |_| Other::Color, None);
     }
 
     #[test]
