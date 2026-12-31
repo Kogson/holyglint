@@ -45,6 +45,24 @@ pub struct Light {
     pub windows: bool,
     pub bar: bool,
     pub popups: bool,
+    pub animation: Animation,
+    /// 1 is normal
+    pub speed: f32,
+}
+
+/// How far each light is in its animation, from 0 to 1
+pub type Phases = [f32; GlintConfig::MAX_LIGHTS];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Animation {
+    #[default]
+    None,
+    /// A streak runs from the glint around both sides of the outline.
+    Shine,
+    /// The glint gets darker and brighter again.
+    Pulse,
+    /// The colors of the rainbow flow along the glint.
+    Rainbow,
 }
 
 /// What is saved. The first light is not in a list, so versions that know only one can read it too.
@@ -68,6 +86,8 @@ struct File {
     reflection_color: Option<[f32; 3]>,
     bar_outline_color: Option<[f32; 3]>,
     bar_outline_fade: f32,
+    animation: Animation,
+    speed: f32,
     more_lights: Vec<Light>,
 }
 
@@ -87,6 +107,8 @@ impl From<File> for GlintConfig {
             windows: file.windows,
             bar: file.bar,
             popups: file.popups,
+            animation: file.animation,
+            speed: file.speed,
         };
         Self {
             enabled: file.enabled,
@@ -120,6 +142,8 @@ impl From<GlintConfig> for File {
             reflection_color: first.reflection_color,
             bar_outline_color: config.bar_outline_color,
             bar_outline_fade: config.bar_outline_fade,
+            animation: first.animation,
+            speed: first.speed,
             more_lights: lights.collect(),
         }
     }
@@ -159,6 +183,8 @@ impl Default for Light {
             windows: true,
             bar: true,
             popups: true,
+            animation: Animation::None,
+            speed: 1.0,
         }
     }
 }
@@ -190,9 +216,40 @@ impl GlintConfig {
         }
         self
     }
+
+    /// Whether anything that can be seen is moving
+    pub fn animated(&self) -> bool {
+        self.enabled
+            && self.lights.iter().any(|light| {
+                light.animation != Animation::None
+                    && light.brightness > 0.0
+                    && (light.windows || light.bar || light.popups)
+            })
+    }
+
+    /// Adds the time that passed, so a new speed doesn't make the animations jump. Neither does a long break.
+    pub fn advance(&self, phases: &mut Phases, seconds: f32) {
+        for (light, phase) in self.lights.iter().zip(phases) {
+            let rounds = seconds.min(0.1) * light.speed / light.animation.seconds();
+            *phase = (*phase + rounds).fract();
+        }
+    }
+}
+
+impl Animation {
+    pub const ALL: [Self; 4] = [Self::None, Self::Shine, Self::Pulse, Self::Rainbow];
+
+    /// How long one round takes at normal speed
+    fn seconds(self) -> f32 {
+        match self {
+            Self::Rainbow => 6.0,
+            _ => 4.0,
+        }
+    }
 }
 
 impl Light {
+    pub const SPEED: RangeInclusive<f32> = 0.25..=3.0;
     pub const LENGTH: RangeInclusive<f32> = 0.25..=3.0;
     pub const RANGE: RangeInclusive<f32> = 0.1..=3.0;
     pub const FALLOFF: RangeInclusive<f32> = 0.0..=2.0;
@@ -214,7 +271,16 @@ impl Light {
                 unit(self.place[0], normal.place[0]),
                 unit(self.place[1], normal.place[1]),
             ],
+            speed: limit(self.speed, Self::SPEED, normal.speed),
             ..self
+        }
+    }
+
+    pub fn brightness_at(&self, phase: f32) -> f32 {
+        if self.animation == Animation::Pulse {
+            self.brightness * (0.625 + 0.375 * (phase * std::f32::consts::TAU).cos())
+        } else {
+            self.brightness
         }
     }
 
@@ -257,6 +323,7 @@ mod tests {
             reflection_length: 99.0,
             reflection_color: Some([2.0, 0.5, f32::NAN]),
             place: [-3.0, f32::NAN],
+            speed: 1e9,
             ..Default::default()
         }
         .clamped();
@@ -266,6 +333,7 @@ mod tests {
         assert_eq!((broken.range, broken.falloff), (0.1, 1.0));
         assert_eq!((broken.softness, broken.reflection_length), (0.0, 3.0));
         assert_eq!(broken.reflection_color, Some([1.0, 0.5, 1.0]));
+        assert_eq!(broken.speed, 3.0);
         assert_eq!(GlintConfig::default().clamped(), GlintConfig::default());
 
         let crowd = GlintConfig {
@@ -311,6 +379,105 @@ mod tests {
         let saved = ron::to_string(&config).unwrap();
         assert!(saved.starts_with(old), "{saved}");
         assert_eq!(ron::from_str::<GlintConfig>(&saved).unwrap(), config);
+    }
+
+    #[test]
+    fn versions_without_animations_can_read_it() {
+        #[derive(Deserialize)]
+        struct Old {
+            brightness: f32,
+            more_lights: Vec<OldLight>,
+        }
+        #[derive(Deserialize)]
+        struct OldLight {
+            length: f32,
+        }
+        let light = Light {
+            animation: Animation::Shine,
+            brightness: 0.5,
+            length: 2.0,
+            ..Default::default()
+        };
+        let config = GlintConfig {
+            lights: vec![light; 2],
+            ..Default::default()
+        };
+        let old: Old = ron::from_str(&ron::to_string(&config).unwrap()).unwrap();
+        assert_eq!((old.brightness, old.more_lights[0].length), (0.5, 2.0));
+    }
+
+    fn animated(animation: Animation) -> GlintConfig {
+        let light = Light {
+            animation,
+            ..Default::default()
+        };
+        GlintConfig {
+            lights: vec![light],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn animations_add_up() {
+        let mut config = animated(Animation::Shine);
+        let mut phases = Phases::default();
+        let mut second = |config: &GlintConfig| {
+            for _ in 0..60 {
+                config.advance(&mut phases, 1.0 / 60.0);
+            }
+            phases[0]
+        };
+        assert!((second(&config) - 0.25).abs() < 1e-3);
+        config.lights[0].speed = 2.0;
+        assert!((second(&config) - 0.75).abs() < 1e-3);
+        assert!((second(&config) - 0.25).abs() < 1e-3, "starts again");
+
+        let mut phases = Phases::default();
+        config.lights[0].speed = 1.0;
+        config.advance(&mut phases, 1000.0);
+        assert!((phases[0] - 0.025).abs() < 1e-3, "no leap after sleep");
+    }
+
+    #[test]
+    fn only_lights_that_can_be_seen_are_animated() {
+        assert!(!GlintConfig::default().animated());
+        let shine = animated(Animation::Shine);
+        assert!(shine.animated());
+        let off = GlintConfig {
+            enabled: false,
+            ..shine.clone()
+        };
+        assert!(!off.animated());
+        for light in [
+            Light {
+                brightness: 0.0,
+                ..shine.lights[0]
+            },
+            Light {
+                windows: false,
+                bar: false,
+                popups: false,
+                ..shine.lights[0]
+            },
+        ] {
+            let lights = vec![Light::default(), light];
+            assert!(
+                !GlintConfig {
+                    lights,
+                    ..shine.clone()
+                }
+                .animated()
+            );
+        }
+    }
+
+    #[test]
+    fn pulse_starts_bright() {
+        let light = animated(Animation::Pulse).lights[0];
+        for (phase, brightness) in [(0.0, 1.0), (0.5, 0.25), (1.0, 1.0)] {
+            assert!((light.brightness_at(phase) - brightness).abs() < 1e-3);
+        }
+        assert_eq!(Light::default().brightness_at(0.5), 1.0);
     }
 
     #[test]
