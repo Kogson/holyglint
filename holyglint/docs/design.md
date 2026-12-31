@@ -38,6 +38,8 @@ Everything that is drawn while something is dragged has to be fast: iced draws o
 
 After that comes the preview itself, and Kosmic takes over the new version at the very end.
 
-**Not now:** packages, other desktops, animated light, shadows between windows, per-window rules.
+**Animations:** see `2027-01-01-animations.md`.
+
+**Not now:** packages, other desktops, shadows between windows, per-window rules.
 
 **Details:** settings are one key (`glint`) next to COSMIC's own display settings, because those already reach the display program live. The app is a workspace member of the cosmic-comp source, so both use one settings type.
