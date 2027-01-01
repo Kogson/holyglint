@@ -616,7 +616,8 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
             let moved = state.moved.get_or_insert(*now);
             let passed = now.duration_since(*moved);
             // the window is drawn for the mouse too, and more often
-            if passed >= FRAME {
+            // rounding can wake it a tiny bit too early
+            if passed + Duration::from_millis(1) >= FRAME {
                 self.glint.advance(&mut state.phases, passed.as_secs_f32());
                 *moved = *now;
             }
