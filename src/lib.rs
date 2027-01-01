@@ -191,6 +191,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
 
     // init backend
     backend::init_backend_auto(&display, &mut event_loop, &mut state)?;
+    backend::render::wayland::glint::animate(&mut state);
 
     if let Err(err) = theme::watch_theme(event_loop.handle()) {
         warn!(?err, "Failed to watch theme");

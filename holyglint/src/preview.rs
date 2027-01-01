@@ -3,7 +3,10 @@
 //! A little copy of the desktop with windows, a popup and the bar. Dragging the dot moves the light,
 //! and the windows can be moved, resized, closed and added too.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 use cosmic::{
     Element, Renderer, Theme,
@@ -19,7 +22,7 @@ use cosmic::{
     },
     widget::image::Handle,
 };
-use cosmic_comp_config::glint::{GlintConfig, Light};
+use cosmic_comp_config::glint::{Animation, GlintConfig, Light, Phases};
 
 use crate::{
     Message,
@@ -40,6 +43,8 @@ const BAR: Rectangle = Rectangle {
 const MARGIN: f32 = 12.0;
 /// How close to a center line the dot jumps onto it, in pixels
 const SNAP: f32 = 8.0;
+/// Between two pictures of an animated light. The preview is drawn on the processor, so not as many as on the desktop.
+const FRAME: Duration = Duration::from_millis(33);
 const ADD: &str = "click me!";
 /// How far from the middle of the dot or a button a click still counts, in pixels
 const TOUCH: f32 = 10.0;
@@ -251,6 +256,54 @@ fn glow(at: Point, middle: Point, reach: f32, softness: f32) -> f32 {
     fade(at.distance(middle) / reach, start, 1.0)
 }
 
+/// How far it is from one of these points to the other along an outline of this size, the shorter way around.
+/// They are measured from its middle.
+fn way_between(size: Size, a: Vector, b: Vector) -> f32 {
+    let half_way = size.width + size.height;
+    let along = |from_middle: Vector| {
+        let (x, y) = (
+            from_middle.x + size.width / 2.0,
+            from_middle.y + size.height / 2.0,
+        );
+        if x * size.height > y * size.width {
+            x + y
+        } else {
+            2.0 * half_way - x - y
+        }
+    };
+    let way = (along(a) - along(b)).abs();
+    way.min(2.0 * half_way - way)
+}
+
+/// Where this point would be if the outline had sharp corners, measured from its middle
+fn sharp(shape: Rectangle, radius: f32, at: Point) -> Vector {
+    let from_middle = at - shape.center();
+    let limit = |value: f32, side: f32| {
+        let inner = (side / 2.0 - radius).max(0.0);
+        value.clamp(-inner, inner)
+    };
+    let inner = Vector::new(
+        limit(from_middle.x, shape.width),
+        limit(from_middle.y, shape.height),
+    );
+    let away = from_middle - inner;
+    inner + away * (radius / away.x.abs().max(away.y.abs()).max(0.001))
+}
+
+/// How much of the streak is at this distance from the light, along the outline
+fn streak(way: f32, half_way: f32, reach: f32, phase: f32) -> f32 {
+    let width = reach * 0.5;
+    let middle = -width + (half_way + 2.0 * width) * phase / 0.7;
+    fade((way - middle).abs(), 0.0, width)
+}
+
+fn rainbow(hue: f32) -> [f32; 3] {
+    [0.0, 2.0, 1.0].map(|third| {
+        let place = (hue + third / 3.0).rem_euclid(1.0);
+        ((place * 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0)
+    })
+}
+
 /// The color of the active window's outline, chosen like cosmic-comp does
 pub fn outline_color(theme: &Theme) -> Color {
     let cosmic = theme.cosmic();
@@ -259,9 +312,9 @@ pub fn outline_color(theme: &Theme) -> Color {
 
 /// The color of the glint at this point of an outline, and how much of the line below it covers.
 /// Where lights meet it gets brighter, and their colors mix.
-fn shine(lights: &[Light], shape: Rectangle, at: Point) -> ([f32; 3], f32) {
+fn shine(lights: &[(Light, f32)], shape: Rectangle, radius: f32, at: Point) -> ([f32; 3], f32) {
     let (mut colors, mut sum, mut dark) = ([0.0; 3], 0.0, 1.0);
-    for light in lights {
+    for (light, phase) in lights {
         let from_corner = [
             light.place[0] * SCREEN.width - shape.x,
             light.place[1] * SCREEN.height - shape.y,
@@ -273,17 +326,30 @@ fn shine(lights: &[Light], shape: Rectangle, at: Point) -> ([f32; 3], f32) {
             light.place[0] * SCREEN.width,
             light.place[1] * SCREEN.height,
         );
-        let facing = glow(at, spot, reach, light.softness);
+        let (mut color, mut own) = (light.color, light.color);
+        let mut facing = glow(at, spot, reach, light.softness);
+        if matches!(light.animation, Animation::Shine | Animation::Rainbow) {
+            let size = shape.size();
+            let way = way_between(size, sharp(shape, radius, at), spot - shape.center());
+            if light.animation == Animation::Shine {
+                let streak = streak(way, size.width + size.height, reach, *phase);
+                facing = facing.max(streak);
+                color = color.map(|c| c + (1.0 - c) * 0.5 * streak);
+            } else {
+                color = rainbow(way / reach - phase);
+                own = color;
+            }
+        }
         let back = reach * light.reflection_length;
         let opposite = light.reflection * glow(at, opposite, back, light.softness);
-        let shine = light.brightness
+        let shine = light.brightness_at(*phase)
             * light.arrives(at.distance(lamp) / SCREEN.height)
             * facing.max(opposite);
         if shine > 0.0 {
-            let reflection = light.reflection_color.unwrap_or(light.color);
-            for (channel, color) in colors.iter_mut().enumerate() {
-                let mixed = light.color[channel] * facing + reflection[channel] * opposite;
-                *color += shine * mixed / (facing + opposite);
+            let reflection = light.reflection_color.unwrap_or(own);
+            for (channel, sum) in colors.iter_mut().enumerate() {
+                let mixed = color[channel] * facing + reflection[channel] * opposite;
+                *sum += shine * mixed / (facing + opposite);
             }
         }
         sum += shine;
@@ -388,7 +454,7 @@ impl Preview<'_> {
         self.target(screen(bounds), at)
     }
 
-    fn paint(&self, frame: &mut Frame, colors: Colors, bounds: Rectangle) {
+    fn paint(&self, frame: &mut Frame, colors: Colors, bounds: Rectangle, phases: Phases) {
         let glint = self.glint;
         let Colors { line, text, .. } = colors;
         let area = screen(bounds);
@@ -417,11 +483,13 @@ impl Preview<'_> {
             let on_screen = shown(area, shape);
             frame.fill(&round(on_screen, radius * scale), colors.window);
 
-            let mut lights = glint.lights.clone();
-            lights.retain(|light| glint.enabled && shines(light));
+            let lights = glint.lights.iter().copied().zip(phases);
+            let lights: Vec<_> = lights
+                .filter(|(light, _)| glint.enabled && shines(light))
+                .collect();
             for piece in outline(on_screen, radius * scale).windows(2) {
                 let at = Point::new((piece[0].x - area.x) / scale, (piece[0].y - area.y) / scale);
-                let (glint, cover) = shine(&lights, shape, at);
+                let (glint, cover) = shine(&lights, shape, radius, at);
                 let mix = |from: f32, to: f32| from + (to - from) * cover;
                 let down = (at.y - shape.y) / shape.height;
                 let alpha = fade(down, 1.0 - fade_below, 1.4 - fade_below);
@@ -514,7 +582,18 @@ struct Colors {
 #[derive(Default)]
 struct State {
     drag: Option<Drag>,
-    picture: Picture<(Rectangle, Colors, GlintConfig, usize, bool, Vec<Window>)>,
+    phases: Phases,
+    /// When the phases were changed, while a light is animated
+    moved: Option<Instant>,
+    picture: Picture<(
+        Rectangle,
+        Colors,
+        GlintConfig,
+        usize,
+        bool,
+        Vec<Window>,
+        Phases,
+    )>,
 }
 
 impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
@@ -527,6 +606,20 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            if !self.glint.animated() {
+                state.moved = None;
+                return None;
+            }
+            let moved = state.moved.get_or_insert(*now);
+            let passed = now.duration_since(*moved);
+            // the window is drawn for the mouse too, and more often
+            if passed >= FRAME {
+                self.glint.advance(&mut state.phases, passed.as_secs_f32());
+                *moved = *now;
+            }
+            return Some(Action::request_redraw_at(*moved + FRAME));
+        }
         if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
             state.drag = None;
             return None;
@@ -599,8 +692,9 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
             self.selected,
             self.center_lines,
             self.windows.to_vec(),
+            state.phases,
         );
-        let paint = |frame: &mut Frame| self.paint(frame, colors, bounds);
+        let paint = |frame: &mut Frame| self.paint(frame, colors, bounds, state.phases);
         state.picture.draw(renderer, bounds.size(), shows, paint)
     }
 
@@ -624,6 +718,73 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shine(lights: &[Light], shape: Rectangle, at: Point) -> ([f32; 3], f32) {
+        let lights: Vec<_> = lights.iter().map(|light| (*light, 0.0)).collect();
+        super::shine(&lights, shape, 0.0, at)
+    }
+
+    #[test]
+    fn the_way_around_has_no_jumps() {
+        let window = Rectangle::new(Point::new(180.0, 130.0), Size::new(760.0, 500.0));
+        for (shape, radius) in [(window, 24.0), (BAR, BAR.height / 2.0), (window, 0.0)] {
+            let half_way = shape.width + shape.height;
+            for spot in [[0.5, 0.0], [0.0, 0.0], [1.0, 0.3]] {
+                let spot = Point::new(
+                    shape.x + spot[0] * shape.width,
+                    shape.y + spot[1] * shape.height,
+                );
+                let way = |at| {
+                    let from = spot - shape.center();
+                    way_between(shape.size(), sharp(shape, radius, at), from)
+                };
+                let ways: Vec<_> = outline(shape, radius).into_iter().map(way).collect();
+                // the points are up to 6.1 apart, and up to twice as far on a stretched corner
+                let jump = ways.windows(2).map(|w| (w[0] - w[1]).abs());
+                assert!(jump.fold(0.0, f32::max) < 13.0, "{shape:?} {spot:?}");
+                let farthest = ways.into_iter().fold(0.0, f32::max);
+                assert!(farthest <= half_way && farthest > half_way - 13.0);
+            }
+        }
+    }
+
+    #[test]
+    fn streak_runs_to_the_opposite_side_and_takes_a_break() {
+        let at = |way, phase| streak(way, 1000.0, 200.0, phase);
+        for phase in [0.0, 0.7, 0.9] {
+            let brightest = (0..=100).map(|i| at(i as f32 * 10.0, phase));
+            assert!(brightest.fold(0.0, f32::max) < 0.01, "{phase}");
+        }
+        assert!(at(500.0, 0.35) > 0.99 && at(0.0, 0.35) == 0.0 && at(1000.0, 0.35) == 0.0);
+        let end = (0..70).map(|i| at(1000.0, i as f32 / 100.0));
+        assert!(end.fold(0.0, f32::max) > 0.95);
+    }
+
+    #[test]
+    fn rainbow_replaces_the_color_but_not_an_own_reflection() {
+        let shape = Rectangle::new(Point::new(400.0, 300.0), Size::new(800.0, 300.0));
+        let red = [1.0, 0.0, 0.0];
+        let light = Light {
+            animation: Animation::Rainbow,
+            falloff: 0.0,
+            reflection: 1.0,
+            length: 0.5,
+            ..Default::default()
+        };
+        let (top, bottom) = (Point::new(800.0, 300.0), Point::new(800.0, 600.0));
+        assert_eq!(shine(&[light], shape, top).0, red);
+        for hue in [0.0, 1.0, -1.0] {
+            let [r, g, b] = rainbow(hue);
+            assert!(r > 0.999 && g < 0.001 && b < 0.001, "{hue}");
+        }
+        let blue = [0.0, 0.0, 1.0];
+        let own = Light {
+            reflection_color: Some(blue),
+            ..light
+        };
+        assert_eq!(shine(&[own], shape, bottom).0, blue);
+        assert_ne!(shine(&[light], shape, bottom).0, blue);
+    }
 
     #[test]
     fn dot_and_light_match() {

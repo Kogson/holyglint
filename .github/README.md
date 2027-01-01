@@ -8,6 +8,7 @@ You change it in the HolyGlint app, and the desktop follows right away:
 
 - **Lights:** up to 4, each with its own place, look, and things it shines on
 - **Look:** your own color, brightness, length and softness
+- **Animation:** a light can shine, pulse or flow through the colors of the rainbow, at your own speed
 - **Distance:** light gets darker the farther it travels, like real light. You choose how far it reaches and how strongly it fades
 - **Reflection:** a second glint on the opposite side, with its own strength, length and color
 - **Place:** drag a light to any place on a small copy of your desktop, with center lines it can snap to, or set it with two sliders
@@ -64,6 +65,8 @@ To place the light, drag the dot in the preview, or use **Light X** and **Light 
 **+** next to **Lights** adds another light. The options in the same box belong to the light that is selected, and you can select one in the list or by clicking its dot. Where two lights meet, the glint gets brighter and their colors mix.
 
 **Range** is how far a light reaches, and **Falloff** is how much darker it gets on the way. With a falloff of 0 %, every window is lit the same, no matter how far away it is.
+
+**Animation** makes the selected light move. **Shine** sends a bright streak around both sides of every outline, **Pulse** makes the glint darker and brighter again, and **Rainbow** lets all colors flow along it instead of the light's own one. Each light has its own animation and speed, so you can mix them. While something is animated, the desktop draws up to 60 pictures a second, which takes some power. It rests on a screen with a fullscreen window.
 
 The reflection has the same color as its light, and the bar's outline the same as your windows, until you click their color and choose another one. **Like the light** and **Like windows** bring that back.
 

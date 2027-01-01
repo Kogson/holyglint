@@ -50,7 +50,7 @@ use crate::{
 };
 
 use cosmic::Theme;
-use cosmic_comp_config::glint::{GlintConfig, Light};
+use cosmic_comp_config::glint::{Animation, GlintConfig, Light, Phases};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -136,10 +136,13 @@ pub static ACTIVE_GROUP_COLOR: [f32; 3] = [0.58, 0.922, 0.922];
 
 /// Current glint settings, already limited to their valid range
 pub static GLINT: LazyLock<parking_lot::RwLock<GlintConfig>> = LazyLock::new(Default::default);
+/// How far the animations of its lights are
+pub static GLINT_PHASES: parking_lot::RwLock<Phases> =
+    parking_lot::RwLock::new([0.0; GlintConfig::MAX_LIGHTS]);
 
 thread_local! {
-    /// The lights for the output being drawn, with their places and ranges in its pixels
-    static FRAME_LIGHTS: Cell<[Option<Light>; GlintConfig::MAX_LIGHTS]> = Cell::default();
+    /// The lights for the output being drawn, with their places and ranges in its pixels, and their phases
+    static FRAME_LIGHTS: Cell<[Option<(Light, f32)>; GlintConfig::MAX_LIGHTS]> = Cell::default();
 }
 
 /// What the outline shader needs to draw the glint of one light. The default draws none.
@@ -156,25 +159,40 @@ struct Glint {
     softness: f32,
     reflection_reach: f32,
     reflection_color: [f32; 3],
+    /// How far the streak is in its round, or -1 for none
+    streak: f32,
+    /// How far the rainbow has moved
+    hue: f32,
 }
 
 impl Glint {
-    fn on(geo: Rectangle<i32, Local>, light: Light) -> Self {
+    /// The shader draws the rainbow instead of this color
+    const RAINBOW: [f32; 3] = [-1.0; 3];
+
+    fn on(geo: Rectangle<i32, Local>, light: Light, phase: f32) -> Self {
         let [x, y] = light.place;
         let place = [x - geo.loc.x as f32, y - geo.loc.y as f32];
         let (spot, reach) = light.spot([geo.size.w as f32, geo.size.h as f32], place);
+        let rainbow = light.animation == Animation::Rainbow;
+        let color = if rainbow { Self::RAINBOW } else { light.color };
         Self {
             spot,
             reach,
-            color: light.color,
-            brightness: light.brightness,
+            color,
+            brightness: light.brightness_at(phase),
             reflection: light.reflection,
             place,
             range: light.range,
             falloff: light.falloff,
             softness: light.softness,
             reflection_reach: reach * light.reflection_length,
-            reflection_color: light.reflection_color.unwrap_or(light.color),
+            reflection_color: light.reflection_color.unwrap_or(color),
+            streak: if light.animation == Animation::Shine {
+                phase
+            } else {
+                -1.0
+            },
+            hue: if rainbow { phase } else { 0.0 },
         }
     }
 }
@@ -252,6 +270,20 @@ struct IndicatorSettings {
     fade_below: f32,
     glints: [Glint; GlintConfig::MAX_LIGHTS],
 }
+
+impl IndicatorSettings {
+    /// Whether both cover the same pixels, so that only their colors can be different
+    fn same_shape(&self, other: &Self) -> bool {
+        (self.thickness, self.outer_radius, self.alpha, self.scale)
+            == (
+                other.thickness,
+                other.outer_radius,
+                other.alpha,
+                other.scale,
+            )
+    }
+}
+
 type IndicatorCache = RefCell<HashMap<Key, (IndicatorSettings, PixelShaderElement)>>;
 
 impl IndicatorShader {
@@ -363,8 +395,10 @@ impl IndicatorShader {
         shines: fn(&Light) -> bool,
     ) -> PixelShaderElement {
         let glints = FRAME_LIGHTS.get().map(|light| {
-            let light = light.filter(shines);
-            light.map_or_else(Glint::default, |light| Glint::on(geo, light))
+            let light = light.filter(|(light, _)| shines(light));
+            light.map_or_else(Glint::default, |(light, phase)| {
+                Glint::on(geo, light, phase)
+            })
         });
         let settings = IndicatorSettings {
             thickness,
@@ -396,55 +430,65 @@ impl IndicatorShader {
             .is_none()
         {
             let thickness: f32 = ((thickness as f64 * scale) / scale) as f32;
-            let shader = Self::get(renderer);
-
-            let elem = PixelShaderElement::new(
-                shader,
-                geo.as_logical(),
-                None, //TODO
-                alpha,
-                vec![
-                    Uniform::new(
-                        "color",
-                        [color[0] * alpha, color[1] * alpha, color[2] * alpha],
-                    ),
-                    Uniform::new("thickness", thickness),
-                    Uniform::new(
-                        "radius",
-                        [
-                            outer_radius[0] as f32,
-                            outer_radius[1] as f32,
-                            outer_radius[2] as f32,
-                            outer_radius[3] as f32,
-                        ],
-                    ),
-                    Uniform::new("scale", scale as f32),
-                    Uniform::new("base", base),
-                    Uniform::new("fade_below", fade_below),
-                    Uniform::new(
-                        "lights",
-                        columns(glints.map(|g| [g.spot[0], g.spot[1], g.reach, g.brightness])),
-                    ),
-                    Uniform::new(
-                        "light_colors",
-                        columns(glints.map(|g| [g.color[0], g.color[1], g.color[2], g.reflection])),
-                    ),
-                    Uniform::new(
-                        "light_lamps",
-                        columns(glints.map(|g| [g.place[0], g.place[1], g.range, g.falloff])),
-                    ),
-                    Uniform::new(
-                        "light_reflections",
-                        columns(glints.map(|g| {
-                            let [red, green, blue] = g.reflection_color;
-                            [red, green, blue, g.reflection_reach]
-                        })),
-                    ),
-                    Uniform::new("light_softness", glints.map(|g| g.softness)),
-                ],
-                Kind::Unspecified,
-            );
-            cache.insert(key.clone(), (settings, elem));
+            let uniforms = vec![
+                Uniform::new(
+                    "color",
+                    [color[0] * alpha, color[1] * alpha, color[2] * alpha],
+                ),
+                Uniform::new("thickness", thickness),
+                Uniform::new(
+                    "radius",
+                    [
+                        outer_radius[0] as f32,
+                        outer_radius[1] as f32,
+                        outer_radius[2] as f32,
+                        outer_radius[3] as f32,
+                    ],
+                ),
+                Uniform::new("scale", scale as f32),
+                Uniform::new("base", base),
+                Uniform::new("fade_below", fade_below),
+                Uniform::new(
+                    "lights",
+                    columns(glints.map(|g| [g.spot[0], g.spot[1], g.reach, g.brightness])),
+                ),
+                Uniform::new(
+                    "light_colors",
+                    columns(glints.map(|g| [g.color[0], g.color[1], g.color[2], g.reflection])),
+                ),
+                Uniform::new(
+                    "light_lamps",
+                    columns(glints.map(|g| [g.place[0], g.place[1], g.range, g.falloff])),
+                ),
+                Uniform::new(
+                    "light_reflections",
+                    columns(glints.map(|g| {
+                        let [red, green, blue] = g.reflection_color;
+                        [red, green, blue, g.reflection_reach]
+                    })),
+                ),
+                Uniform::new("light_softness", glints.map(|g| g.softness)),
+                Uniform::new("light_streaks", glints.map(|g| g.streak)),
+                Uniform::new("light_hues", glints.map(|g| g.hue)),
+            ];
+            match cache.get_mut(&key) {
+                // the same element with a new look, so only the outline is drawn again and not all that is inside
+                Some((old, elem)) if old.same_shape(&settings) => {
+                    elem.update_uniforms(uniforms);
+                    *old = settings;
+                }
+                _ => {
+                    let elem = PixelShaderElement::new(
+                        Self::get(renderer),
+                        geo.as_logical(),
+                        None, //TODO
+                        alpha,
+                        uniforms,
+                        Kind::Unspecified,
+                    );
+                    cache.insert(key.clone(), (settings, elem));
+                }
+            }
         }
 
         let elem = &mut cache.get_mut(&key).unwrap().1;
@@ -562,6 +606,8 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
             UniformName::new("light_lamps", UniformType::Matrix4x4),
             UniformName::new("light_reflections", UniformType::Matrix4x4),
             UniformName::new("light_softness", UniformType::_4f),
+            UniformName::new("light_streaks", UniformType::_4f),
+            UniformName::new("light_hues", UniformType::_4f),
         ],
     )?;
     let rectangle_shader = renderer.compile_custom_pixel_shader(
@@ -905,15 +951,17 @@ where
     let mut lights = [None; GlintConfig::MAX_LIGHTS];
     let glint = GLINT.read();
     if glint.enabled {
-        for (slot, light) in lights.iter_mut().zip(&glint.lights) {
+        let phases = *GLINT_PHASES.read();
+        for ((slot, light), phase) in lights.iter_mut().zip(&glint.lights).zip(phases) {
             let [x, y] = light.place;
             let place = [x * output_size.w as f32, y * output_size.h as f32];
             let range = light.range * output_size.h as f32;
-            *slot = Some(Light {
+            let light = Light {
                 place,
                 range,
                 ..*light
-            });
+            };
+            *slot = Some((light, phase));
         }
     }
     std::mem::drop(glint);

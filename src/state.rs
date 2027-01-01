@@ -255,6 +255,8 @@ pub struct Common {
     pub kiosk_exit_code: Option<i32>,
 
     pub gesture_state: Option<GestureState>,
+    /// Runs while HolyGlint has animated lights
+    pub glint_timer: Option<RegistrationToken>,
 
     /// Active libei sender seats, keyed by their `eis` connection. Tracked so their virtual
     /// keyboards can be re-created when the keyboard configuration changes at runtime.
@@ -807,6 +809,7 @@ impl State {
                 should_stop: false,
                 kiosk_exit_code: None,
                 gesture_state: None,
+                glint_timer: None,
                 ei_seats: std::collections::HashMap::new(),
                 ei_keyboard_source: std::collections::HashMap::new(),
                 ei_pointer_buttons: std::collections::HashMap::new(),

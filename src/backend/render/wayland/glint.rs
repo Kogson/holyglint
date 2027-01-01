@@ -1,25 +1,77 @@
+use std::time::{Duration, Instant};
+
+use calloop::timer::{TimeoutAction, Timer};
 use cosmic_comp_config::glint::Light;
 use smithay::{
     backend::renderer::{
         ImportAll, Renderer,
         element::{Element, Id, Kind, RenderElement},
         glow::GlowRenderer,
-        utils::CommitCounter,
+        utils::{CommitCounter, DamageSet},
     },
     desktop::LayerSurface,
+    output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Buffer, Logical, Physical, Rectangle, Scale, user_data::UserDataMap},
     wayland::{compositor::with_states, shell::wlr_layer::Layer},
 };
 
+use tracing::warn;
+
 use super::SurfaceRenderElement;
 use crate::{
     backend::render::{
-        GLINT, IndicatorShader, element::AsGlowRenderer, hollow::HollowShaderElement,
+        GLINT, GLINT_PHASES, IndicatorShader, element::AsGlowRenderer, hollow::HollowShaderElement,
     },
+    shell::Shell,
+    state::State,
     utils::prelude::*,
     wayland::handlers::background_effect::ComputedBlurRegionCachedState,
 };
+
+/// Smooth for something this calm, also on faster screens
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// Starts or stops the clock of the animated lights. Call this when the settings are different.
+pub fn animate(state: &mut State) {
+    let animated = GLINT.read().animated();
+    if animated == state.common.glint_timer.is_some() {
+        return;
+    }
+    let events = state.common.event_loop_handle.clone();
+    if let Some(timer) = state.common.glint_timer.take() {
+        events.remove(timer);
+        return;
+    }
+    let mut last = Instant::now();
+    let timer = events.insert_source(Timer::from_duration(FRAME), move |_, _, state| {
+        let passed = last.elapsed().as_secs_f32();
+        last = Instant::now();
+        GLINT.read().advance(&mut GLINT_PHASES.write(), passed);
+        for output in outputs_with_glint(&state.common.shell.read()) {
+            state.backend.schedule_render(&output);
+        }
+        TimeoutAction::ToDuration(FRAME)
+    });
+    match timer {
+        Ok(timer) => state.common.glint_timer = Some(timer),
+        Err(err) => warn!(?err, "The lights can't be animated"),
+    }
+}
+
+/// A fullscreen window sets the pace of its screen itself, and covers all outlines.
+fn outputs_with_glint(shell: &Shell) -> Vec<Output> {
+    if shell.session_lock.is_some() {
+        return Vec::new();
+    }
+    let seat = shell.seats.last_active();
+    let fullscreen = |output: &&Output| {
+        let active = shell.workspaces.active(output);
+        active.is_some_and(|(_, workspace)| workspace.get_fullscreen(seat).is_some())
+    };
+    let outputs = shell.outputs().filter(|output| !fullscreen(output));
+    outputs.cloned().collect()
+}
 
 /// Glint over the border that a popup, panel or launcher draws itself, or a bar's outline.
 pub struct GlintElement(HollowShaderElement);
@@ -119,6 +171,14 @@ impl Element for GlintElement {
 
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.0.geometry(scale)
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        self.0.damage_since(scale, commit)
     }
 
     fn alpha(&self) -> f32 {

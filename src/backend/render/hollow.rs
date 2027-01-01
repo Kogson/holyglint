@@ -3,7 +3,7 @@ use smithay::{
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
         gles::{GlesError, element::PixelShaderElement},
         glow::{GlowFrame, GlowRenderer},
-        utils::{CommitCounter, OpaqueRegions},
+        utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{Buffer, Physical, Rectangle, Scale, Size, user_data::UserDataMap},
 };
@@ -43,11 +43,20 @@ impl HollowShaderElement {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
     ) -> Vec<Rectangle<i32, Physical>> {
-        let full = self.elem.src().size;
-        let holes = self.holes.iter();
-        let holes = holes.filter_map(|insets| hole(full, src, dst.size, *insets));
-        Rectangle::subtract_rects_many(damage.iter().copied(), holes)
+        outside_holes(self.elem.src().size, src, dst.size, self.holes, damage)
     }
+}
+
+fn outside_holes(
+    full: Size<f64, Buffer>,
+    src: Rectangle<f64, Buffer>,
+    dst: Size<i32, Physical>,
+    holes: [[f64; 4]; 2],
+    damage: &[Rectangle<i32, Physical>],
+) -> Vec<Rectangle<i32, Physical>> {
+    let holes = holes.into_iter();
+    let holes = holes.filter_map(|insets| hole(full, src, dst, insets));
+    Rectangle::subtract_rects_many(damage.iter().copied(), holes)
 }
 
 /// Two rectangles that cross each other, one between the left and right corners and one between the upper and
@@ -105,6 +114,20 @@ impl Element for HollowShaderElement {
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.elem.geometry(scale)
     }
+    /// Without the holes, or everything below them would be drawn again for each step of an animated glint.
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        if commit == Some(self.current_commit()) {
+            return DamageSet::default();
+        }
+        let all = Rectangle::from_size(self.geometry(scale).size);
+        self.damage_outside_holes(self.src(), all, &[all])
+            .into_iter()
+            .collect()
+    }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         self.elem.opaque_regions(scale)
     }
@@ -161,10 +184,7 @@ mod tests {
             let full = Rectangle::from_size(Size::<f64, Buffer>::from((w as f64, h as f64)));
             let dst = Size::<i32, Physical>::from((w * scale, h * scale));
             let holes = inside_outline(1, [radius; 4]);
-            let holes = holes
-                .into_iter()
-                .filter_map(|i| hole(full.size, full, dst, i));
-            let drawn = Rectangle::subtract_rects_many([Rectangle::from_size(dst)], holes);
+            let drawn = outside_holes(full.size, full, dst, holes, &[Rectangle::from_size(dst)]);
 
             let pixels: i32 = drawn.iter().map(|part| part.size.w * part.size.h).sum();
             assert!(pixels <= most, "{pixels} of {}", dst.w * dst.h);

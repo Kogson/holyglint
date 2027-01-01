@@ -56,7 +56,7 @@ pub type Phases = [f32; GlintConfig::MAX_LIGHTS];
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Animation {
     #[default]
-    None,
+    Off,
     /// A streak runs from the glint around both sides of the outline.
     Shine,
     /// The glint gets darker and brighter again.
@@ -183,7 +183,7 @@ impl Default for Light {
             windows: true,
             bar: true,
             popups: true,
-            animation: Animation::None,
+            animation: Animation::Off,
             speed: 1.0,
         }
     }
@@ -221,7 +221,7 @@ impl GlintConfig {
     pub fn animated(&self) -> bool {
         self.enabled
             && self.lights.iter().any(|light| {
-                light.animation != Animation::None
+                light.animation != Animation::Off
                     && light.brightness > 0.0
                     && (light.windows || light.bar || light.popups)
             })
@@ -237,7 +237,7 @@ impl GlintConfig {
 }
 
 impl Animation {
-    pub const ALL: [Self; 4] = [Self::None, Self::Shine, Self::Pulse, Self::Rainbow];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Shine, Self::Pulse, Self::Rainbow];
 
     /// How long one round takes at normal speed
     fn seconds(self) -> f32 {
@@ -392,18 +392,24 @@ mod tests {
         struct OldLight {
             length: f32,
         }
-        let light = Light {
-            animation: Animation::Shine,
-            brightness: 0.5,
-            length: 2.0,
-            ..Default::default()
-        };
-        let config = GlintConfig {
-            lights: vec![light; 2],
-            ..Default::default()
-        };
-        let old: Old = ron::from_str(&ron::to_string(&config).unwrap()).unwrap();
-        assert_eq!((old.brightness, old.more_lights[0].length), (0.5, 2.0));
+        for animation in Animation::ALL {
+            let light = Light {
+                animation,
+                brightness: 0.5,
+                length: 2.0,
+                ..Default::default()
+            };
+            let config = GlintConfig {
+                lights: vec![light; 2],
+                ..Default::default()
+            };
+            let saved = ron::to_string(&config).unwrap();
+            let name = format!("animation:{animation:?},");
+            assert_eq!(saved.matches(&name).count(), 2, "{saved}");
+            assert_eq!(ron::from_str::<GlintConfig>(&saved).unwrap(), config);
+            let old: Old = ron::from_str(&saved).unwrap();
+            assert_eq!((old.brightness, old.more_lights[0].length), (0.5, 2.0));
+        }
     }
 
     fn animated(animation: Animation) -> GlintConfig {

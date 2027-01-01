@@ -25,7 +25,7 @@ use cosmic::{
 };
 use cosmic_comp_config::{
     CosmicCompConfig,
-    glint::{GlintConfig, Light},
+    glint::{Animation, GlintConfig, Light},
 };
 
 pub use pick::pick;
@@ -381,7 +381,7 @@ impl Page {
         let space = cosmic::theme::spacing();
         // The options get the height they need, and the preview the rest, but always enough to be useful.
         widget::responsive(move |size| {
-            let preview = (size.height * 0.35).min(260.0);
+            let preview = (size.height * 0.3).min(260.0);
             let options = widget::column::with_capacity(2)
                 .push_maybe(
                     self.problem
@@ -610,9 +610,44 @@ impl Page {
             wide,
         );
 
+        let mut animation = widget::row::with_capacity(Animation::ALL.len() + 2)
+            .align_y(Alignment::Center)
+            .spacing(space.space_xxxs);
+        if wide {
+            animation = animation.push(widget::text::body("Animation").width(LABEL));
+        }
+        for each in Animation::ALL {
+            let name = widget::text::body(format!("{each:?}"));
+            let animated = Light {
+                animation: each,
+                ..light
+            };
+            animation = animation.push(
+                choice(name, each == light.animation)
+                    .padding([4, 6]) // or the speed doesn't fit next to them
+                    .on_press(Message::Light(animated)),
+            );
+        }
+        let speed = (light.animation != Animation::Off).then(|| {
+            // the buttons leave no space for a label as wide as the others
+            let width = if wide { Length::Shrink } else { LABEL };
+            let change = set_light(light, |l, v| l.speed = v);
+            labeled_slider("Speed", width, Light::SPEED, light.speed, change)
+        });
+        let animation = if wide {
+            let speed =
+                speed.map(|speed| widget::container(speed).padding([0, 0, 0, space.space_xs]));
+            animation.push_maybe(speed).into()
+        } else {
+            let mut lines = vec![widget::text::body("Animation").into(), animation.into()];
+            lines.extend(speed);
+            rows(lines)
+        };
+
         let selected_light = rows(vec![
             lights.into(),
             color,
+            animation,
             beside(vec![look, reflection], wide),
             beside(vec![distance, place], wide),
             shines_on,
@@ -705,8 +740,18 @@ fn slider<'a>(
     value: f32,
     change: impl Fn(f32) -> Message + 'static,
 ) -> Element<'a, Message> {
+    labeled_slider(label, LABEL, range, value, change)
+}
+
+fn labeled_slider<'a>(
+    label: &'static str,
+    label_width: Length,
+    range: RangeInclusive<f32>,
+    value: f32,
+    change: impl Fn(f32) -> Message + 'static,
+) -> Element<'a, Message> {
     widget::row::with_capacity(3)
-        .push(widget::text::body(label).width(LABEL))
+        .push(widget::text::body(label).width(label_width))
         .push(widget::slider(range, value, change).step(0.01))
         .push(
             widget::text::body(format!("{:.0} %", value * 100.0))
@@ -738,16 +783,24 @@ fn light_button<'a>(index: usize, color: [f32; 3], selected: bool) -> Element<'a
         .push(widget::text::body((index + 1).to_string()))
         .align_y(Alignment::Center)
         .spacing(6);
-    widget::button::custom(content)
+    choice(content, selected)
         .name(format!("Light {}", index + 1))
+        .on_press(Message::Select(index))
+        .into()
+}
+
+/// One of several buttons, of which one is selected
+fn choice<'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+) -> widget::Button<'a, Message> {
+    widget::button::custom(content)
         .class(if selected {
             cosmic::theme::Button::Suggested
         } else {
             cosmic::theme::Button::Standard
         })
         .padding([4, 10])
-        .on_press(Message::Select(index))
-        .into()
 }
 
 #[cfg(test)]

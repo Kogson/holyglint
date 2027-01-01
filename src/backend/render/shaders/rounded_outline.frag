@@ -18,6 +18,8 @@ uniform mat4 light_colors; // and the strength of the reflection
 uniform mat4 light_lamps; // where it is, its range, falloff
 uniform mat4 light_reflections; // color, how far it reaches
 uniform vec4 light_softness; // no column, just one number for each
+uniform vec4 light_streaks; // how far it is in its round, or -1 for none
+uniform vec4 light_hues; // how far the rainbow has moved, which is drawn for a color of -1
 
 float rounding_alpha(vec2 coords, vec2 size, vec4 radius) {
     vec2 center;
@@ -54,12 +56,29 @@ float arrives(vec2 coords, vec4 lamp) {
     return pow(1.0 + dot(away, away), -lamp.w);
 }
 
+// The way around the outline to this point, clockwise from the upper left corner
+float along(vec2 coords) {
+    // a round corner is stretched to a sharp one, so there is no jump in it
+    float r = max(max(radius.x, radius.y), max(radius.z, radius.w));
+    vec2 inner = clamp(coords, min(vec2(r), size / 2.0), max(size - vec2(r), size / 2.0));
+    vec2 away = coords - inner;
+    vec2 at = inner + away * r / max(max(abs(away.x), abs(away.y)), 0.001);
+    bool upper_right = at.x * size.y > at.y * size.x;
+    return upper_right ? at.x + at.y : 2.0 * (size.x + size.y) - at.x - at.y;
+}
+
+vec3 rainbow(float hue) {
+    return clamp(abs(fract(hue + vec3(0.0, 2.0, 1.0) / 3.0) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+}
+
 // Bright where the outline faces a light, with a fainter reflection opposite.
 // Where lights meet it gets brighter, and their colors mix.
 vec4 glint(vec2 coords) {
     vec3 colors = vec3(0.0);
     float sum = 0.0;
     float dark = 1.0;
+    float way = along(coords);
+    float half_way = size.x + size.y;
     for (int i = 0; i < 4; i++) {
         vec4 light = lights[i];
         vec4 color = light_colors[i];
@@ -67,6 +86,23 @@ vec4 glint(vec2 coords) {
         if (light.w > 0.0) {
             float facing = glow(coords, light.xy, light.z, light_softness[i]);
             float opposite = color.w * glow(coords, size - light.xy, back.w, light_softness[i]);
+            if (light_streaks[i] >= 0.0 || color.r < 0.0) {
+                float from_light = abs(way - along(light.xy));
+                from_light = min(from_light, 2.0 * half_way - from_light);
+                if (light_streaks[i] >= 0.0) {
+                    // on both sides from the light to the opposite end, and then a break
+                    float width = light.z * 0.5;
+                    float middle = mix(-width, half_way + width, light_streaks[i] / 0.7);
+                    float streak = 1.0 - smoothstep(0.0, width, abs(from_light - middle));
+                    facing = max(facing, streak);
+                    color.rgb = mix(color.rgb, vec3(1.0), 0.5 * streak);
+                }
+                vec3 hues = rainbow(from_light / light.z - light_hues[i]);
+                if (color.r < 0.0)
+                    color.rgb = hues;
+                if (back.r < 0.0)
+                    back.rgb = hues;
+            }
             float shine = light.w * arrives(coords, light_lamps[i]) * max(facing, opposite);
             if (shine > 0.0)
                 colors += shine * (color.rgb * facing + back.rgb * opposite) / (facing + opposite);

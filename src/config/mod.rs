@@ -1025,6 +1025,7 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                 if new != state.common.config.cosmic_conf.glint {
                     *crate::backend::render::GLINT.write() = new.clone().clamped();
                     state.common.config.cosmic_conf.glint = new;
+                    crate::backend::render::wayland::glint::animate(state);
                     for output in state.common.shell.read().outputs() {
                         state.backend.schedule_render(output);
                     }
