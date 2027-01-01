@@ -22,7 +22,7 @@ use cosmic::{
     },
     widget::image::Handle,
 };
-use cosmic_comp_config::glint::{Animation, GlintConfig, Light, Phases};
+use cosmic_comp_config::glint::{GlintConfig, Light, Look, Phases};
 
 use crate::{
     Message,
@@ -256,8 +256,8 @@ fn glow(at: Point, middle: Point, reach: f32, softness: f32) -> f32 {
     fade(at.distance(middle) / reach, start, 1.0)
 }
 
-/// How far it is from one of these points to the other along an outline of this size, the shorter way around.
-/// They are measured from its middle.
+/// How far it is from the second point to the first along an outline of this size, the shorter way around and
+/// negative if that is to the left. They are measured from its middle.
 fn way_between(size: Size, a: Vector, b: Vector) -> f32 {
     let half_way = size.width + size.height;
     let along = |from_middle: Vector| {
@@ -271,8 +271,8 @@ fn way_between(size: Size, a: Vector, b: Vector) -> f32 {
             2.0 * half_way - x - y
         }
     };
-    let way = (along(a) - along(b)).abs();
-    way.min(2.0 * half_way - way)
+    let way = along(a) - along(b);
+    way - 2.0 * half_way * (way / (2.0 * half_way)).round()
 }
 
 /// Where this point would be if the outline had sharp corners, measured from its middle
@@ -290,13 +290,6 @@ fn sharp(shape: Rectangle, radius: f32, at: Point) -> Vector {
     inner + away * (radius / away.x.abs().max(away.y.abs()).max(0.001))
 }
 
-/// How much of the streak is at this distance from the light, along the outline
-fn streak(way: f32, half_way: f32, reach: f32, phase: f32) -> f32 {
-    let width = reach * 0.5;
-    let middle = -width + (half_way + 2.0 * width) * phase / 0.7;
-    fade((way - middle).abs(), 0.0, width)
-}
-
 fn rainbow(hue: f32) -> [f32; 3] {
     [0.0, 2.0, 1.0].map(|third| {
         let place = (hue + third / 3.0).rem_euclid(1.0);
@@ -312,9 +305,9 @@ pub fn outline_color(theme: &Theme) -> Color {
 
 /// The color of the glint at this point of an outline, and how much of the line below it covers.
 /// Where lights meet it gets brighter, and their colors mix.
-fn shine(lights: &[(Light, f32)], shape: Rectangle, radius: f32, at: Point) -> ([f32; 3], f32) {
+fn shine(looks: &[Look], shape: Rectangle, radius: f32, at: Point) -> ([f32; 3], f32) {
     let (mut colors, mut sum, mut dark) = ([0.0; 3], 0.0, 1.0);
-    for (light, phase) in lights {
+    for Look { light, streak, hue } in looks {
         let from_corner = [
             light.place[0] * SCREEN.width - shape.x,
             light.place[1] * SCREEN.height - shape.y,
@@ -326,27 +319,38 @@ fn shine(lights: &[(Light, f32)], shape: Rectangle, radius: f32, at: Point) -> (
             light.place[0] * SCREEN.width,
             light.place[1] * SCREEN.height,
         );
-        let (mut color, mut own) = (light.color, light.color);
+        let back = reach * light.reflection_length;
         let mut facing = glow(at, spot, reach, light.softness);
-        if matches!(light.animation, Animation::Shine | Animation::Rainbow) {
-            let size = shape.size();
-            let way = way_between(size, sharp(shape, radius, at), spot - shape.center());
-            if light.animation == Animation::Shine {
-                let streak = streak(way, size.width + size.height, reach, *phase);
-                facing = facing.max(streak);
-                color = color.map(|c| c + (1.0 - c) * 0.5 * streak);
-            } else {
-                color = rainbow(way / reach - phase);
-                own = color;
+        let mut opposite = light.reflection * glow(at, opposite, back, light.softness);
+        let mut color = light.color;
+        let mut reflection = light.reflection_color.unwrap_or(color);
+        if streak.is_some() || hue.is_some() {
+            let way = way_between(
+                shape.size(),
+                sharp(shape, radius, at),
+                spot - shape.center(),
+            );
+            if let Some(middle) = streak {
+                let way_back = way - way.signum() * (shape.width + shape.height);
+                for (light, color, at) in [
+                    (&mut facing, &mut color, way / reach),
+                    (&mut opposite, &mut reflection, way_back / back),
+                ] {
+                    let streak = fade((at - middle).abs(), 0.0, 0.4);
+                    *light *= 0.55 + 1.45 * streak;
+                    *color = color.map(|c| c + (1.0 - c) * 0.5 * streak.powi(3));
+                }
+            }
+            if let Some(hue) = hue {
+                color = rainbow(way.abs() / reach - hue);
+                reflection = light.reflection_color.unwrap_or(color);
             }
         }
-        let back = reach * light.reflection_length;
-        let opposite = light.reflection * glow(at, opposite, back, light.softness);
-        let shine = light.brightness_at(*phase)
+        let shine = light.brightness
             * light.arrives(at.distance(lamp) / SCREEN.height)
             * facing.max(opposite);
+        let shine = shine.min(1.0);
         if shine > 0.0 {
-            let reflection = light.reflection_color.unwrap_or(own);
             for (channel, sum) in colors.iter_mut().enumerate() {
                 let mixed = color[channel] * facing + reflection[channel] * opposite;
                 *sum += shine * mixed / (facing + opposite);
@@ -454,7 +458,7 @@ impl Preview<'_> {
         self.target(screen(bounds), at)
     }
 
-    fn paint(&self, frame: &mut Frame, colors: Colors, bounds: Rectangle, phases: Phases) {
+    fn paint(&self, frame: &mut Frame, colors: Colors, bounds: Rectangle, looks: &[Look]) {
         let glint = self.glint;
         let Colors { line, text, .. } = colors;
         let area = screen(bounds);
@@ -483,10 +487,8 @@ impl Preview<'_> {
             let on_screen = shown(area, shape);
             frame.fill(&round(on_screen, radius * scale), colors.window);
 
-            let lights = glint.lights.iter().copied().zip(phases);
-            let lights: Vec<_> = lights
-                .filter(|(light, _)| glint.enabled && shines(light))
-                .collect();
+            let mut lights = looks.to_vec();
+            lights.retain(|look| glint.enabled && shines(&look.light));
             for piece in outline(on_screen, radius * scale).windows(2) {
                 let at = Point::new((piece[0].x - area.x) / scale, (piece[0].y - area.y) / scale);
                 let (glint, cover) = shine(&lights, shape, radius, at);
@@ -592,7 +594,7 @@ struct State {
         usize,
         bool,
         Vec<Window>,
-        Phases,
+        Vec<Look>,
     )>,
 }
 
@@ -618,7 +620,10 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
                 self.glint.advance(&mut state.phases, passed.as_secs_f32());
                 *moved = *now;
             }
-            return Some(Action::request_redraw_at(*moved + FRAME));
+            let rest = self.glint.rest(&state.phases, FRAME.as_secs_f32());
+            return Some(Action::request_redraw_at(
+                *moved + Duration::from_secs_f32(rest),
+            ));
         }
         if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
             state.drag = None;
@@ -685,6 +690,7 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
             },
             on_add: button.on.into(),
         };
+        let looks = self.glint.looks(&state.phases);
         let shows = (
             bounds,
             colors,
@@ -692,9 +698,9 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
             self.selected,
             self.center_lines,
             self.windows.to_vec(),
-            state.phases,
+            looks.clone(),
         );
-        let paint = |frame: &mut Frame| self.paint(frame, colors, bounds, state.phases);
+        let paint = |frame: &mut Frame| self.paint(frame, colors, bounds, &looks);
         state.picture.draw(renderer, bounds.size(), shows, paint)
     }
 
@@ -717,11 +723,13 @@ impl canvas::Program<Message, Theme, Renderer> for Preview<'_> {
 
 #[cfg(test)]
 mod tests {
+    use cosmic_comp_config::glint::Animation;
+
     use super::*;
 
     fn shine(lights: &[Light], shape: Rectangle, at: Point) -> ([f32; 3], f32) {
-        let lights: Vec<_> = lights.iter().map(|light| (*light, 0.0)).collect();
-        super::shine(&lights, shape, 0.0, at)
+        let looks: Vec<_> = lights.iter().map(|light| light.look(0.0)).collect();
+        super::shine(&looks, shape, 0.0, at)
     }
 
     #[test]
@@ -736,7 +744,7 @@ mod tests {
                 );
                 let way = |at| {
                     let from = spot - shape.center();
-                    way_between(shape.size(), sharp(shape, radius, at), from)
+                    way_between(shape.size(), sharp(shape, radius, at), from).abs()
                 };
                 let ways: Vec<_> = outline(shape, radius).into_iter().map(way).collect();
                 // the points are up to 6.1 apart, and up to twice as far on a stretched corner
@@ -749,15 +757,42 @@ mod tests {
     }
 
     #[test]
-    fn streak_runs_to_the_opposite_side_and_takes_a_break() {
-        let at = |way, phase| streak(way, 1000.0, 200.0, phase);
-        for phase in [0.0, 0.7, 0.9] {
-            let brightest = (0..=100).map(|i| at(i as f32 * 10.0, phase));
-            assert!(brightest.fold(0.0, f32::max) < 0.01, "{phase}");
+    fn streak_stays_in_the_glint() {
+        let shape = Rectangle::new(Point::new(400.0, 300.0), Size::new(800.0, 300.0));
+        let light = Light {
+            animation: Animation::Shine,
+            falloff: 0.0,
+            length: 0.5,
+            ..Default::default()
+        };
+        let cover = |x: f32, y: f32, phase| {
+            super::shine(&[light.look(phase)], shape, 0.0, Point::new(x, y)).1
+        };
+        // the glint and its reflection are in the middle of the upper and lower edge, and 165 long on each side
+        assert!(cover(800.0, 300.0, 0.25) > 0.99 && cover(800.0, 300.0, 0.0) < 0.56);
+        assert!(
+            cover(740.0, 300.0, 0.18) > cover(860.0, 300.0, 0.18) + 0.2,
+            "from the left"
+        );
+        assert!(
+            cover(860.0, 300.0, 0.32) > cover(740.0, 300.0, 0.32) + 0.2,
+            "to the right"
+        );
+        assert!(
+            cover(800.0, 600.0, 0.25) > cover(800.0, 600.0, 0.0) + 0.2,
+            "reflection"
+        );
+        for step in 0..100 {
+            let phase = step as f32 / 100.0;
+            for (x, y) in [
+                (400.0, 450.0),
+                (1200.0, 450.0),
+                (600.0, 300.0),
+                (1000.0, 600.0),
+            ] {
+                assert_eq!(cover(x, y, phase), 0.0, "{x} {y} {phase}");
+            }
         }
-        assert!(at(500.0, 0.35) > 0.99 && at(0.0, 0.35) == 0.0 && at(1000.0, 0.35) == 0.0);
-        let end = (0..70).map(|i| at(1000.0, i as f32 / 100.0));
-        assert!(end.fold(0.0, f32::max) > 0.95);
     }
 
     #[test]

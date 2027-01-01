@@ -57,12 +57,30 @@ pub type Phases = [f32; GlintConfig::MAX_LIGHTS];
 pub enum Animation {
     #[default]
     Off,
-    /// A streak runs from the glint around both sides of the outline.
+    /// A streak runs through the glint.
     Shine,
+    /// The glint flashes up, and once more but weaker.
+    Gleam,
     /// The glint gets darker and brighter again.
     Pulse,
     /// The colors of the rainbow flow along the glint.
     Rainbow,
+}
+
+/// What an animated light looks like at some moment. Its brightness can be above 1, which makes more of the glint shine fully. As long as it stays the same, nothing has to be drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub light: Light,
+    /// Where the middle of the streak is, from -[`Self::STREAK_END`] to [`Self::STREAK_END`].
+    /// The glint reaches from -1 to 1.
+    pub streak: Option<f32>,
+    /// How far the rainbow has moved, from 0 to 1. It is drawn instead of the light's color.
+    pub hue: Option<f32>,
+}
+
+impl Look {
+    /// The streak is outside of the glint here, half of it is 0.4 wide.
+    pub const STREAK_END: f32 = 1.4;
 }
 
 /// What is saved. The first light is not in a list, so versions that know only one can read it too.
@@ -227,17 +245,43 @@ impl GlintConfig {
             })
     }
 
-    /// Adds the time that passed, so a new speed doesn't make the animations jump. Neither does a long break.
+    pub fn looks(&self, phases: &Phases) -> Vec<Look> {
+        let lights = self.lights.iter().zip(phases);
+        lights.map(|(light, phase)| light.look(*phase)).collect()
+    }
+
+    /// Adds the time that passed, so a new speed doesn't make the animations jump.
     pub fn advance(&self, phases: &mut Phases, seconds: f32) {
         for (light, phase) in self.lights.iter().zip(phases) {
-            let rounds = seconds.min(0.1) * light.speed / light.animation.seconds();
+            let rounds = seconds * light.speed / light.animation.seconds();
             *phase = (*phase + rounds).fract();
         }
+    }
+
+    /// How long nothing has to be drawn, in seconds and at least one `picture`. Not longer than a moment, because the
+    /// settings can change meanwhile.
+    pub fn rest(&self, phases: &Phases, picture: f32) -> f32 {
+        let now = self.looks(phases);
+        let (mut ahead, mut rest) = (*phases, 0.0);
+        while rest < 0.25 {
+            self.advance(&mut ahead, picture);
+            rest += picture;
+            if self.looks(&ahead) != now {
+                break;
+            }
+        }
+        rest
     }
 }
 
 impl Animation {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Shine, Self::Pulse, Self::Rainbow];
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Shine,
+        Self::Gleam,
+        Self::Pulse,
+        Self::Rainbow,
+    ];
 
     /// How long one round takes at normal speed
     fn seconds(self) -> f32 {
@@ -276,12 +320,42 @@ impl Light {
         }
     }
 
-    pub fn brightness_at(&self, phase: f32) -> f32 {
-        if self.animation == Animation::Pulse {
-            self.brightness * (0.625 + 0.375 * (phase * std::f32::consts::TAU).cos())
-        } else {
-            self.brightness
+    pub fn look(&self, phase: f32) -> Look {
+        // slow changes need fewer pictures: nobody can see smaller steps than these
+        let steps = |count: f32| (phase * count).floor() / count;
+        let mut look = Look {
+            light: *self,
+            streak: None,
+            hue: None,
+        };
+        let light = &mut look.light;
+        match self.animation {
+            Animation::Off => {}
+            Animation::Shine => {
+                let way = (phase / 0.5).min(1.0);
+                look.streak = Some((2.0 * way - 1.0) * Look::STREAK_END);
+            }
+            Animation::Gleam => {
+                let flash = |start: f32| {
+                    let since = phase - start;
+                    let rise = (since / 0.06).clamp(0.0, 1.0);
+                    let fall = (1.0 - (since - 0.06) / 0.3).clamp(0.0, 1.0);
+                    rise * fall * fall
+                };
+                let flash = flash(0.0).max(0.5 * flash(0.26));
+                let white = |color: [f32; 3]| color.map(|c| c + (1.0 - c) * 0.5 * flash.powi(3));
+                light.brightness *= 0.55 + 1.45 * flash;
+                light.length *= 1.0 + 0.5 * flash;
+                light.color = white(light.color);
+                light.reflection_color = light.reflection_color.map(white);
+            }
+            Animation::Pulse => {
+                let turn = steps(120.0) * std::f32::consts::TAU;
+                light.brightness *= 0.625 + 0.375 * turn.cos();
+            }
+            Animation::Rainbow => look.hue = Some(steps(180.0)),
         }
+        look
     }
 
     /// How much of it arrives at this distance, which is measured like the range.
@@ -439,9 +513,24 @@ mod tests {
         assert!((second(&config) - 0.25).abs() < 1e-3, "starts again");
 
         let mut phases = Phases::default();
-        config.lights[0].speed = 1.0;
-        config.advance(&mut phases, 1000.0);
-        assert!((phases[0] - 0.025).abs() < 1e-3, "no leap after sleep");
+        config.advance(&mut phases, 100_000.3);
+        assert!((0.0..1.0).contains(&phases[0]), "after sleep");
+    }
+
+    #[test]
+    fn rests_until_something_changes() {
+        let rest = |animation, phase| animated(animation).rest(&[phase; 4], 1.0 / 60.0) * 60.0;
+        assert_eq!(rest(Animation::Shine, 0.2).round(), 1.0);
+        assert!(rest(Animation::Shine, 0.6) >= 15.0);
+        assert!(rest(Animation::Gleam, 0.7) >= 15.0);
+        assert_eq!(rest(Animation::Rainbow, 0.0001).round(), 2.0);
+        // the busiest light decides
+        let mut mixed = animated(Animation::Gleam);
+        mixed.lights.push(animated(Animation::Shine).lights[0]);
+        assert_eq!(
+            (mixed.rest(&[0.7, 0.2, 0.0, 0.0], 1.0 / 60.0) * 60.0).round(),
+            1.0
+        );
     }
 
     #[test]
@@ -478,12 +567,50 @@ mod tests {
     }
 
     #[test]
-    fn pulse_starts_bright() {
-        let light = animated(Animation::Pulse).lights[0];
+    fn looks_change_during_a_round() {
+        let look = |animation, phase| animated(animation).lights[0].look(phase);
         for (phase, brightness) in [(0.0, 1.0), (0.5, 0.25), (1.0, 1.0)] {
-            assert!((light.brightness_at(phase) - brightness).abs() < 1e-3);
+            let pulse = look(Animation::Pulse, phase).light.brightness;
+            assert!((pulse - brightness).abs() < 1e-3);
         }
-        assert_eq!(Light::default().brightness_at(0.5), 1.0);
+        for (phase, streak) in [(0.0, -1.4), (0.25, 0.0), (0.5, 1.4), (0.9, 1.4)] {
+            let shine = look(Animation::Shine, phase).streak.unwrap();
+            assert!((shine - streak).abs() < 1e-3);
+        }
+        let gleam = |phase| {
+            let light = look(Animation::Gleam, phase).light;
+            (light.brightness, light.length)
+        };
+        assert_eq!((gleam(0.06), gleam(0.0)), ((2.0, 1.5), (0.55, 1.0)));
+        assert_eq!(gleam(0.7), gleam(0.0), "a break");
+        assert!(gleam(0.32).0 > gleam(0.25).0, "the second flash");
+        let off = Light::default();
+        assert_eq!(off.look(0.3), off.look(0.6));
+    }
+
+    #[test]
+    fn only_as_many_pictures_as_can_be_seen() {
+        for (animation, most) in [
+            (Animation::Off, 0),
+            (Animation::Shine, 125),
+            (Animation::Gleam, 155),
+            (Animation::Pulse, 120),
+            (Animation::Rainbow, 120),
+        ] {
+            let config = animated(animation);
+            let mut phases = Phases::default();
+            let mut pictures = 0;
+            // four seconds
+            for _ in 0..240 {
+                let before = config.looks(&phases);
+                config.advance(&mut phases, 1.0 / 60.0);
+                pictures += usize::from(config.looks(&phases) != before);
+            }
+            assert!(
+                pictures <= most && pictures >= most * 3 / 4,
+                "{animation:?} {pictures}"
+            );
+        }
     }
 
     #[test]

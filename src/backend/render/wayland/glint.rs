@@ -47,11 +47,23 @@ pub fn animate(state: &mut State) {
     let timer = events.insert_source(Timer::from_duration(FRAME), move |_, _, state| {
         let passed = last.elapsed().as_secs_f32();
         last = Instant::now();
-        GLINT.read().advance(&mut GLINT_PHASES.write(), passed);
+        let (changed, rest) = {
+            let (glint, mut phases) = (GLINT.read(), GLINT_PHASES.write());
+            let before = glint.looks(&phases);
+            glint.advance(&mut phases, passed);
+            let rest = glint.rest(&phases, FRAME.as_secs_f32());
+            (
+                glint.looks(&phases) != before,
+                Duration::from_secs_f32(rest),
+            )
+        };
+        if !changed {
+            return TimeoutAction::ToDuration(rest);
+        }
         for output in outputs_with_glint(&state.common.shell.read()) {
             state.backend.schedule_render(&output);
         }
-        TimeoutAction::ToDuration(FRAME)
+        TimeoutAction::ToDuration(rest)
     });
     match timer {
         Ok(timer) => state.common.glint_timer = Some(timer),

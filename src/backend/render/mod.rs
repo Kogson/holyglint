@@ -50,7 +50,7 @@ use crate::{
 };
 
 use cosmic::Theme;
-use cosmic_comp_config::glint::{Animation, GlintConfig, Light, Phases};
+use cosmic_comp_config::glint::{GlintConfig, Light, Look, Phases};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -141,8 +141,8 @@ pub static GLINT_PHASES: parking_lot::RwLock<Phases> =
     parking_lot::RwLock::new([0.0; GlintConfig::MAX_LIGHTS]);
 
 thread_local! {
-    /// The lights for the output being drawn, with their places and ranges in its pixels, and their phases
-    static FRAME_LIGHTS: Cell<[Option<(Light, f32)>; GlintConfig::MAX_LIGHTS]> = Cell::default();
+    /// The lights for the output being drawn, with their places and ranges in its pixels
+    static FRAME_LIGHTS: Cell<[Option<Look>; GlintConfig::MAX_LIGHTS]> = Cell::default();
 }
 
 /// What the outline shader needs to draw the glint of one light. The default draws none.
@@ -159,7 +159,7 @@ struct Glint {
     softness: f32,
     reflection_reach: f32,
     reflection_color: [f32; 3],
-    /// How far the streak is in its round, or -1 for none
+    /// Where the streak is in the glint, or [`Self::NO_STREAK`]
     streak: f32,
     /// How far the rainbow has moved
     hue: f32,
@@ -168,18 +168,19 @@ struct Glint {
 impl Glint {
     /// The shader draws the rainbow instead of this color
     const RAINBOW: [f32; 3] = [-1.0; 3];
+    const NO_STREAK: f32 = -10.0;
 
-    fn on(geo: Rectangle<i32, Local>, light: Light, phase: f32) -> Self {
+    fn on(geo: Rectangle<i32, Local>, look: Look) -> Self {
+        let light = look.light;
         let [x, y] = light.place;
         let place = [x - geo.loc.x as f32, y - geo.loc.y as f32];
         let (spot, reach) = light.spot([geo.size.w as f32, geo.size.h as f32], place);
-        let rainbow = light.animation == Animation::Rainbow;
-        let color = if rainbow { Self::RAINBOW } else { light.color };
+        let color = look.hue.map_or(light.color, |_| Self::RAINBOW);
         Self {
             spot,
             reach,
             color,
-            brightness: light.brightness_at(phase),
+            brightness: light.brightness,
             reflection: light.reflection,
             place,
             range: light.range,
@@ -187,12 +188,8 @@ impl Glint {
             softness: light.softness,
             reflection_reach: reach * light.reflection_length,
             reflection_color: light.reflection_color.unwrap_or(color),
-            streak: if light.animation == Animation::Shine {
-                phase
-            } else {
-                -1.0
-            },
-            hue: if rainbow { phase } else { 0.0 },
+            streak: look.streak.unwrap_or(Self::NO_STREAK),
+            hue: look.hue.unwrap_or_default(),
         }
     }
 }
@@ -394,11 +391,9 @@ impl IndicatorShader {
         fade_below: f32,
         shines: fn(&Light) -> bool,
     ) -> PixelShaderElement {
-        let glints = FRAME_LIGHTS.get().map(|light| {
-            let light = light.filter(|(light, _)| shines(light));
-            light.map_or_else(Glint::default, |(light, phase)| {
-                Glint::on(geo, light, phase)
-            })
+        let glints = FRAME_LIGHTS.get().map(|look| {
+            let look = look.filter(|look| shines(&look.light));
+            look.map_or_else(Glint::default, |look| Glint::on(geo, look))
         });
         let settings = IndicatorSettings {
             thickness,
@@ -951,17 +946,13 @@ where
     let mut lights = [None; GlintConfig::MAX_LIGHTS];
     let glint = GLINT.read();
     if glint.enabled {
-        let phases = *GLINT_PHASES.read();
-        for ((slot, light), phase) in lights.iter_mut().zip(&glint.lights).zip(phases) {
+        let looks = glint.looks(&GLINT_PHASES.read());
+        for (slot, mut look) in lights.iter_mut().zip(looks) {
+            let light = &mut look.light;
             let [x, y] = light.place;
-            let place = [x * output_size.w as f32, y * output_size.h as f32];
-            let range = light.range * output_size.h as f32;
-            let light = Light {
-                place,
-                range,
-                ..*light
-            };
-            *slot = Some((light, phase));
+            light.place = [x * output_size.w as f32, y * output_size.h as f32];
+            light.range *= output_size.h as f32;
+            *slot = Some(look);
         }
     }
     std::mem::drop(glint);
