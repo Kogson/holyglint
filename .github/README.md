@@ -32,10 +32,10 @@ The part after the last `~` has to match [`holyglint/based-on`](../holyglint/bas
 
 ## Install
 
-1. Install [Rust](https://rustup.rs) and the packages needed for building:
+1. Install the packages needed for building, then [Rust](https://rustup.rs):
 
    ```sh
-   sudo apt install git build-essential pkg-config libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev libdisplay-info-dev libpixman-1-dev
+   sudo apt install curl git build-essential pkg-config libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev libdisplay-info-dev libpixman-1-dev
    ```
 
 2. Download and build HolyGlint. The first build takes a while. Everything goes into your home folder.
