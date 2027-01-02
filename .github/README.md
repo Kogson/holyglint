@@ -58,7 +58,7 @@ The part after the last `~` has to match [`holyglint/based-on`](../holyglint/bas
 
 Open **HolyGlint** from the app library. Changes show up immediately and are saved.
 
-![The HolyGlint app with a white and a pink light, and their glint on the windows and the bar](../holyglint/docs/screenshot.png)
+![The HolyGlint app with a light in all colors of the rainbow and a pink one, and their glint on the windows and the bar](../holyglint/docs/screenshot.png)
 
 To place the light, drag the dot in the preview, or use **Light X** and **Light Y**. **Center lines** shows the middle of the screen. While it is on, the dot snaps to a line when you get close.
 
